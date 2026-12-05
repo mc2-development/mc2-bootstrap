@@ -347,12 +347,14 @@ run_server_bootstrap() {
   local missing=()
   command -v curl >/dev/null 2>&1 || missing+=("curl")
   command -v systemctl >/dev/null 2>&1 || missing+=("systemd (systemctl)")
+  # The API certificate is checked with it once k3s is up; missing then, it reads as a bad SAN.
+  command -v openssl >/dev/null 2>&1 || missing+=("openssl")
   if [[ ${#missing[@]} -gt 0 ]]; then
     echo "      Missing: ${missing[*]}"
     echo "      Install these first, then re-run."
     exit 1
   fi
-  echo "      ✓ curl and systemd present"
+  echo "      ✓ curl, systemd and openssl present"
 
   # Before k3s, so the API certificate carries the tailnet address from the start; with
   # only headscale's port forwarded, the tunnel is the only route in from outside.
@@ -503,7 +505,6 @@ run_server_bootstrap() {
   echo "      Writing the k3s config (certificate addresses, image GC, snapshots)"
   mkdir -p /etc/rancher/k3s
   _k3s_cfg=/etc/rancher/k3s/config.yaml
-  san_added=""
   if [[ -f "$_k3s_cfg" ]] && ! grep -q "image-gc-high-threshold" "$_k3s_cfg" 2>/dev/null; then
     echo "      ! $_k3s_cfg already exists and does not set image-gc thresholds."
     echo "        Not overwriting it — merge these by hand:"
@@ -516,9 +517,6 @@ run_server_bootstrap() {
     echo "          etcd-snapshot-schedule-cron: \"0 */6 * * *\""
     echo "          etcd-snapshot-retention: 20"
   else
-    if [[ -n "$ts_ip" ]] && ! grep -qF "\"$ts_ip\"" "$_k3s_cfg" 2>/dev/null; then
-      san_added=1
-    fi
     # Snapshots stay local: off-server upload needs credentials, and this repo is public.
     {
       echo "tls-san:"
@@ -528,9 +526,10 @@ run_server_bootstrap() {
     } >"$_k3s_cfg"
     echo "      ✓ certificate for $public_ip${ts_ip:+ and $ts_ip}; image GC at 70%/60%;"
     echo "        etcd snapshots every 6h keeping 20 ($_k3s_cfg)"
-    if systemctl is-active --quiet k3s 2>/dev/null && [[ -z "$san_added" ]]; then
-      echo "      ! k3s is already running — this file is read at startup, so a"
-      echo "        change is pending until:  systemctl restart k3s"
+    if systemctl is-active --quiet k3s 2>/dev/null; then
+      echo "      ! k3s is already running and reads this file at startup. An address"
+      echo "        missing from the API certificate is applied below with a restart;"
+      echo "        any other change waits for:  systemctl restart k3s"
       echo "        (brief API-server outage; running pods are not restarted)"
     fi
   fi
@@ -545,15 +544,29 @@ run_server_bootstrap() {
     done
     return 1
   }
+  # Exact, not a prefix: 100.114.126.1 must not match a stale 100.114.126.12.
+  cert_names() {
+    openssl s_client -connect 127.0.0.1:6443 </dev/null 2>/dev/null \
+      | openssl x509 -noout -ext subjectAltName 2>/dev/null \
+      | grep -qE "IP Address:${1//./\\.}(,|\$)"
+  }
+  # Read from the live certificate, not from what config.yaml just gained: a run cut off
+  # before its restart, or a changed --ip, must still end with every address served.
+  _wanted=("$public_ip")
+  if [[ -n "$ts_ip" ]]; then _wanted+=("$ts_ip"); fi
   if systemctl is-active --quiet k3s 2>/dev/null; then
-    if [[ -n "$san_added" ]]; then
+    _unnamed=()
+    for _addr in "${_wanted[@]}"; do
+      cert_names "$_addr" || _unnamed+=("$_addr")
+    done
+    if [[ ${#_unnamed[@]} -gt 0 ]]; then
       # The serving certificate is reconciled against tls-san at startup; the check
       # below is what proves it, since the k3s docs do not promise it.
-      run_with_spinner "restarting k3s to add $ts_ip to the API certificate" \
+      run_with_spinner "restarting k3s to add ${_unnamed[*]} to the API certificate" \
         systemctl restart k3s
       run_with_spinner "waiting for the node to become Ready" wait_ready
     else
-      echo "      ✓ k3s already running — leaving it alone"
+      echo "      ✓ k3s already running, its certificate names ${_wanted[*]} — leaving it alone"
     fi
   else
     if [[ -n "$ts_ip" ]]; then
@@ -575,21 +588,18 @@ run_server_bootstrap() {
     run_with_spinner "waiting for the node to become Ready" wait_ready
   fi
 
-  if [[ -n "$ts_ip" ]]; then
-    _sans_live="$(openssl s_client -connect 127.0.0.1:6443 </dev/null 2>/dev/null \
-      | openssl x509 -noout -ext subjectAltName 2>/dev/null || true)"
-    # Exact, not a prefix: 100.114.126.1 must not match a stale 100.114.126.12.
-    if grep -qE "IP Address:${ts_ip//./\\.}(,|\$)" <<<"$_sans_live"; then
-      echo "      ✓ the API certificate names $ts_ip"
+  for _addr in "${_wanted[@]}"; do
+    if cert_names "$_addr"; then
+      echo "      ✓ the API certificate names $_addr"
     else
-      echo "      ✗ the API certificate does not name $ts_ip."
+      echo "      ✗ the API certificate does not name $_addr."
       echo "        First, $_k3s_cfg must list it under tls-san. If it does, k3s"
       echo "        keeps the certificate in the kube-system/k3s-serving secret and"
       echo "        /var/lib/rancher/k3s/server/tls/dynamic-cert.json; with both removed,"
       echo "        a restart issues a new one from tls-san. Then re-run this script."
       exit 1
     fi
-  fi
+  done
   echo ""
 
   # Absolute path: /usr/local/bin is not always on root's PATH in a non-login shell,
