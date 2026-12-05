@@ -6,7 +6,7 @@ k3s server. Two implementations live here while one replaces the other:
 | | |
 |---|---|
 | `mc2-bootstrap` | The Rust CLI, a full-screen wizard for macOS, Linux and Windows. **In progress** |
-| `bootstrap.sh` | The bash script it replaces. Still the one that installs anything, and the one Terraform runs |
+| `bootstrap.sh` | The bash script it replaces. Still the one that installs anything, and the one the server runs |
 
 This repo is public so a fresh machine can fetch it without credentials. **Nothing
 secret may ever be added to it.**
@@ -100,7 +100,7 @@ Each tool is tagged in the wizard with what brought it in (`frontend`, `rust`,
 Locked behind the server passphrase, unless `MC2_SERVER_PASSPHRASE` already matches.
 It reads the same variables as `bootstrap.sh --server` and shows each check with its
 fix. With no terminal it prints the checks and exits non-zero if any fails. `--ip`
-overrides the detected public IP.
+overrides the detected address; `--no-tailnet` checks the first run on a new cluster.
 
 ### Layout
 
@@ -162,11 +162,11 @@ The tools, and why each is on the list:
 No IDE is installed: `virtualize --setup` writes run configurations for JetBrains and
 VS Code alike, so the choice stays yours. Two steps stay manual because no script can
 take them: switching on Kubernetes in Docker Desktop, and an admin registering this Mac
-on the tailnet (`mc2 --tailnet register <id> <user>`).
+on the tailnet (`mc2 ops --tailnet register <id> <user>`).
 
 **`tailscale` is checked for every preset, including Frontend.** Every
-`mc2-dev.com` hostname resolves to the server's tailnet address and the provider
-firewall drops the public IP, so a machine that has not joined the tailnet cannot reach
+`mc2-dev.com` hostname resolves to the server's tailnet address and nothing else
+answers from outside, so a machine that has not joined the tailnet cannot reach
 the dev tier at all. Installed as a
 cask (the macOS client is a GUI app that ships the CLI as a symlink); signing in
 and being invited to the tailnet stay manual.
@@ -193,57 +193,61 @@ virtualize --setup
 
 Installs k3s on a fresh Linux box. Needs no repos and no checkout.
 
-**Normally nobody runs this.** `mc2-terraform/server` registers it as the VPS
-provider's post-install hook, which fetches it at a pinned commit, verifies its
-checksum and runs it while the OS is still installing. Provisioning a node is a
-`terraform apply`. This repo is public so that hook can reach a raw URL — **nothing
-secret may ever be added to it**; the unattended path takes its credentials from the
-environment the hook sets.
+It runs on the box over ssh, as the account that logs in, through `sudo`. `sudo` drops
+the caller's environment, so the variables go through `sudo env`. There are no prompts:
+a missing variable is a refusal naming the fix rather than a default — a guard that
+defaults is not a guard. This repo is public so a bare box can fetch it — **nothing
+secret may ever be added to it**.
+
+**A new cluster is two runs**, because the tailnet's control plane, headscale, runs in
+the cluster this script installs. The first run installs k3s with only the box's own
+address in the API certificate; behind a router that is the LAN address, passed with
+`--ip`:
 
 ```bash
-MC2_SERVER_PASSPHRASE=... MC2_CONFIRM_HOSTNAME=$(hostname) MC2_TS_AUTHKEY=... \
-  MC2_TS_LOGIN_SERVER=https://headscale.mc2-dev.com:8443 MC2_DISABLE_UFW=1 \
-  bash bootstrap.sh --server
+scp bootstrap.sh <user>@<LAN_IP>:
+ssh -t <user>@<LAN_IP> 'sudo env MC2_SERVER_PASSPHRASE=... MC2_CONFIRM_HOSTNAME=$(hostname) \
+  bash bootstrap.sh --server --no-tailnet --ip <LAN_IP>'
 ```
 
-There are no prompts: a missing variable is a refusal naming the fix rather than a
-default — a guard that defaults is not a guard. `MC2_TS_AUTHKEY` is the one that
-matters: without a key `tailscale up` blocks on a browser URL nobody is watching, and
-that single fact is what kept provisioning manual. Terraform mints the key
-preauthorized, single-use and tagged, so the node joins as `tag:server`, its subnet
-route is auto-approved by the tailnet policy, and it has no key expiry to lock anyone
-out of a box with no inbound firewall rules.
-
-With no terminal there is nothing to watch, so `/var/log/mc2-bootstrap.log` is the run
-— `tail -f` it from the provider's web console.
-
-Repairing an existing box by hand is the same command over ssh, with the same
-variables; `mc2 --tailnet key server` mints the tailnet key:
+Once mc2-k8s has headscale answering (`mc2-k8s/docs/05-production-server.md`), the
+second run joins the tailnet with a key from `mc2 ops --tailnet key server --dev`, adds
+the tailnet address to `tls-san`, restarts k3s and checks the live certificate names it:
 
 ```bash
-scp bootstrap.sh root@<TAILNET_IP>:/tmp/
-ssh root@<TAILNET_IP> 'MC2_SERVER_PASSPHRASE=... MC2_CONFIRM_HOSTNAME=$(hostname) \
+ssh -t <user>@<LAN_IP> 'sudo env MC2_SERVER_PASSPHRASE=... MC2_CONFIRM_HOSTNAME=$(hostname) \
   MC2_TS_AUTHKEY=... MC2_TS_LOGIN_SERVER=https://headscale.mc2-dev.com:8443 \
-  MC2_DISABLE_UFW=1 bash /tmp/bootstrap.sh --server'
+  bash bootstrap.sh --server --ip <LAN_IP>'
 ```
 
-Guards either way: refuses non-Linux, refuses non-root, requires the shared passphrase
+Repairing an existing box is the second command again, over the tailnet. The key is
+preauthorized, tagged and valid for 24 hours, so the node joins as `tag:server`, its subnet
+route is auto-approved by the tailnet policy, and it has no key expiry to lock anyone
+out. `MC2_DISABLE_UFW=1` is needed only when ufw is active. `/var/log/mc2-bootstrap.log`
+keeps every run.
+
+Guards on every run: refuses non-Linux, refuses non-root, requires the shared passphrase
 (an accident guard, not a security control), and the hostname named in advance.
+`--no-tailnet` also refuses on a box that is already on a tailnet.
 
 #### What it does
 
-**Tailscale first, before k3s.** The ordering is load-bearing in both directions: k3s
-bakes its API certificate at install time and the tailnet address can only enter as a
-`--tls-san`, and with the provider firewall closed the tunnel is the only route to the
-host at all. `--accept-dns=false` is not optional on a Kubernetes node — accepting
-tailnet DNS rewrites `/etc/resolv.conf`, which is what CoreDNS forwards to, so
-in-cluster resolution breaks in a way that looks like a CoreDNS bug.
+**Tailscale before k3s, unless `--no-tailnet`.** With only headscale's ports reachable
+from outside, the tunnel is the only route to the host. `--accept-dns=false` is not
+optional on a Kubernetes node — accepting tailnet DNS rewrites `/etc/resolv.conf`,
+which is what CoreDNS forwards to, so in-cluster resolution breaks in a way that looks
+like a CoreDNS bug.
 
-**Then k3s**, pinned to `K3S_VERSION`, with three install-time-only decisions:
+**The API certificate's addresses live in `tls-san` in `/etc/rancher/k3s/config.yaml`**,
+not in install flags, so a re-run can add the tailnet address to a running cluster. k3s
+reconciles its serving certificate against `tls-san` at startup, which its docs do not
+spell out, so the script reads the live certificate with `openssl` after the restart and
+refuses if the address is missing, naming the secret and file to remove.
+
+**Then k3s**, pinned to `K3S_VERSION`, with two install-time-only decisions:
 
 | flag | why it cannot wait |
 |---|---|
-| `--tls-san` | Both the public and tailnet addresses. A SAN cannot be added to a running cluster without reinstalling. |
 | `--secrets-encryption` | Otherwise every Secret sits base64-encoded in the datastore, where a snapshot or cloned disk hands over every password. Enabling it later needs a restart. |
 | `--cluster-init` | Embedded etcd instead of SQLite. SQLite has **no snapshot mechanism at all** — `k3s etcd-snapshot` does not apply to it — so losing `state.db` loses the cluster, not just the data. |
 
@@ -255,26 +259,30 @@ out now rather than at a restore.
 It also writes snapshot and kubelet settings to `/etc/rancher/k3s/config.yaml`
 (6-hourly snapshots keeping 20; image GC at 70%/60%, because the kubelet's defaults do
 not count the BuildKit cache PVC and the disk fills before it acts), raises inotify
-limits to 8192/524288 in `/etc/sysctl.d`, and caps the journal at 500M. All four are
-files rather than flags, so re-running fixes an existing node. Off-server snapshot
-upload needs bucket credentials and is written by `mc2-terraform`, not here.
+limits to 8192/524288 in `/etc/sysctl.d`, caps the journal at 500M, and masks the sleep
+targets and ignores the lid in `/etc/systemd/logind.conf.d` — a box that suspends takes
+the cluster with it. All of these are files rather than flags, so re-running fixes an
+existing node. Off-server snapshot upload needs bucket credentials and is not written
+here.
 
 It disables `ufw` when `MC2_DISABLE_UFW=1` and refuses otherwise: ufw filters flannel
 VXLAN and the pod/service CIDRs and breaks networking in ways that look like application
-bugs.
+bugs. The inbound firewall sits in front of the host instead: behind a router, only
+8443/tcp and 3478/udp (headscale) are forwarded, and machines on the same LAN still
+reach 22, 6443, 80 and 443.
 
 #### Afterwards
 
 The kubeconfig lands at `/root/mc2-server.kubeconfig` with context `mc2-server` — named
 for the role, not the vendor, because the previous `mc2-hetzner` pair turned a provider
-change into a rename across five files in four repos.
+change into a rename across five files in four repos. Run through sudo, a copy goes to
+the caller's home, which is what the closing text's `scp` fetches:
 
 ```bash
-scp root@<TAILNET_IP>:/root/mc2-server.kubeconfig ~/.kube/mc2-server.yaml
+scp <user>@<TAILNET_IP>:mc2-server.kubeconfig ~/.kube/mc2-server.yaml
 export KUBECONFIG=~/.kube/mc2-server.yaml && kubectl get nodes
 ```
 
-Keep it as its own file. Then close the provider firewall — zero inbound rules, and
-**attached**; an unattached firewall filters nothing — but only after `kubectl get
-nodes` works over the tunnel. Closing it first locks you out of a box with no other way
-in. Everything else is `mc2-k8s/docs/05-production-server.md`.
+Keep it as its own file. After the first run of a new cluster it points at the LAN
+address; the second run rewrites it to the tailnet one. Everything else is
+`mc2-k8s/docs/05-production-server.md`.
