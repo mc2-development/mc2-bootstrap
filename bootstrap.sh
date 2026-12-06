@@ -1,13 +1,13 @@
 #!/bin/bash
 # Prepares a machine: --member sets up a developer Mac, --server installs k3s on a
-# Linux host. Terraform runs the server mode as the provider's post-install hook, with
-# every answer in the environment; see usage(). This repo is PUBLIC — nothing secret goes in it.
+# Linux host. The server mode runs over ssh through sudo, with every answer in the
+# environment; see usage(). This repo is PUBLIC — nothing secret goes in it.
 # No pipefail: ~27 pipelines rely on the first command being allowed to fail.
 set -eu
 
 GITHUB_OWNER="${GITHUB_OWNER:-mc2-development}"
 
-# A post-install hook has no login environment, so $HOME is unset and `set -u` aborts.
+# A non-login root environment can leave $HOME unset, and `set -u` aborts.
 : "${HOME:=/root}"
 
 WORK_DIR="$HOME/Work"
@@ -48,6 +48,7 @@ MC2_LOGIN_SERVER="${MC2_TS_LOGIN_SERVER:-https://headscale.mc2-dev.com:8443}"
 
 MODE="member"
 IP_OVERRIDE=""
+NO_TAILNET=""
 usage() {
   cat <<'EOF'
 Usage: bootstrap.sh [--member | --server] [options]
@@ -57,11 +58,18 @@ Modes:
   --server          Set up a Linux k3s host. Installs k3s only — no repos, no SSH keys.
 
 Options:
-  --ip <address>    Server mode: override the auto-detected public IP.
+  --ip <address>    Server mode: the address k3s serves on. Detected when omitted;
+                    behind a router, pass the LAN address.
+  --no-tailnet      Server mode: k3s first, on a box whose tailnet does not exist yet
+                    (headscale runs in this cluster). A later --server run without it
+                    joins the tailnet and adds its address to the API certificate.
   -h, --help        Show this message.
 
-Server mode takes every answer from the environment and asks nothing: Terraform runs
-it as the provider's post-install hook, and a repair over ssh passes the same values.
+Server mode takes every answer from the environment and asks nothing. sudo drops the
+caller's environment, so pass the values through it:
+
+  sudo env MC2_SERVER_PASSPHRASE=... MC2_CONFIRM_HOSTNAME=$(hostname) ... bash bootstrap.sh --server
+
 A value that is missing is a refusal, not a default — a guard that defaults is not one.
 Everything is tee'd to /var/log/mc2-bootstrap.log.
 
@@ -86,6 +94,10 @@ while [[ $# -gt 0 ]]; do
     --ip)
       IP_OVERRIDE="$2"
       shift 2
+      ;;
+    --no-tailnet)
+      NO_TAILNET=1
+      shift
       ;;
     -h | --help)
       usage
@@ -252,8 +264,8 @@ sha256_of() {
 # SERVER MODE
 # ==============================================================================
 run_server_bootstrap() {
-  # Terraform runs this with nobody watching, and a repair over ssh passes the same
-  # variables, so there is no interactive path: a missing value is a refusal.
+  # The first run and a repair pass the same variables over ssh, so there is no
+  # interactive path: a missing value is a refusal.
   UNATTENDED=1
   banner "Server bootstrap (k3s)"
 
@@ -272,14 +284,14 @@ run_server_bootstrap() {
 
   if [[ "$EUID" -ne 0 ]]; then
     echo "Refusing: --server needs root (it installs k3s as a systemd service)."
+    echo "  Run it through sudo, passing the variables: sudo env MC2_...=... bash bootstrap.sh --server"
     exit 1
   fi
 
   # --- guard 2: passphrase -----------------------------------------------------
   local supplied="${MC2_SERVER_PASSPHRASE:-}"
   if [[ -z "$supplied" ]]; then
-    echo "Refusing: MC2_SERVER_PASSPHRASE is not set. Terraform passes it; by hand, so does"
-    echo "  the ssh command — see usage (--help)."
+    echo "Refusing: MC2_SERVER_PASSPHRASE is not set. Pass it through sudo — see usage (--help)."
     exit 1
   fi
 
@@ -303,7 +315,7 @@ run_server_bootstrap() {
   fi
 
   if [[ -z "$public_ip" ]]; then
-    echo "Could not determine this machine's public IP. Pass it explicitly: --ip <address>"
+    echo "Could not determine this machine's address. Pass it explicitly: --ip <address>"
     exit 1
   fi
 
@@ -311,11 +323,12 @@ run_server_bootstrap() {
   echo "About to install k3s on:"
   echo ""
   echo "      hostname   $hostname_here"
-  echo "      public IP  $public_ip"
+  echo "      address    $public_ip"
+  [[ -n "$NO_TAILNET" ]] && echo "      tailnet    not yet (--no-tailnet)"
   echo ""
   echo "This installs a Kubernetes control plane and its bundled Traefik."
 
-  # The machine is named in advance; Terraform fills it in.
+  # The machine is named in advance, by whoever runs the command.
   local typed="${MC2_CONFIRM_HOSTNAME:-}"
   if [[ -z "$typed" ]]; then
     echo "Refusing: MC2_CONFIRM_HOSTNAME is not set."
@@ -334,16 +347,26 @@ run_server_bootstrap() {
   local missing=()
   command -v curl >/dev/null 2>&1 || missing+=("curl")
   command -v systemctl >/dev/null 2>&1 || missing+=("systemd (systemctl)")
+  # The API certificate is checked with it once k3s is up; missing then, it reads as a bad SAN.
+  command -v openssl >/dev/null 2>&1 || missing+=("openssl")
   if [[ ${#missing[@]} -gt 0 ]]; then
     echo "      Missing: ${missing[*]}"
     echo "      Install these first, then re-run."
     exit 1
   fi
-  echo "      ✓ curl and systemd present"
+  echo "      ✓ curl, systemd and openssl present"
 
-  # Before k3s: the API certificate is baked at install time and needs the tailnet SAN,
-  # and with the firewall closed the tunnel is the only route in.
-  if ! command -v tailscale >/dev/null 2>&1; then
+  # Before k3s, so the API certificate carries the tailnet address from the start; with
+  # only headscale's port forwarded, the tunnel is the only route in from outside.
+  if [[ -n "$NO_TAILNET" ]]; then
+    # A node already on a tailnet would get a certificate without its tailnet address.
+    if tailscale status >/dev/null 2>&1; then
+      echo "Refusing: --no-tailnet, but this machine is already on a tailnet."
+      echo "  Run --server without it, so the tailnet address goes into the certificate."
+      exit 1
+    fi
+    echo "      · tailscale skipped (--no-tailnet): headscale runs in the cluster this installs"
+  elif ! command -v tailscale >/dev/null 2>&1; then
     echo "      Installing tailscale (the only way into this host once the firewall is closed)"
     # The vendor script adds the signing key and the release channel; apt alone cannot.
     run_with_spinner "curl tailscale.com/install.sh | sh" \
@@ -375,7 +398,9 @@ run_server_bootstrap() {
   # --accept-dns=false is not optional: tailnet DNS rewrites the resolv.conf CoreDNS
   # forwards to.
   _ts_routes="$(tailscale debug prefs 2>/dev/null | grep -A2 '"AdvertiseRoutes"' | grep -c "$K3S_SERVICE_CIDR" || true)"
-  if tailscale status >/dev/null 2>&1 && [[ "${_ts_routes:-0}" -gt 0 ]]; then
+  if [[ -n "$NO_TAILNET" ]]; then
+    :
+  elif tailscale status >/dev/null 2>&1 && [[ "${_ts_routes:-0}" -gt 0 ]]; then
     echo "      ✓ tailscale up, already advertising $K3S_SERVICE_CIDR"
   else
     echo ""
@@ -407,7 +432,8 @@ run_server_bootstrap() {
     else
       echo "Refusing: MC2_TS_AUTHKEY is not set."
       echo "  Without a key 'tailscale up' blocks on a browser URL nobody is watching."
-      echo "  Terraform mints one; by hand: mc2 ops --tailnet key server"
+      echo "  Mint one: mc2 ops --tailnet key server --dev"
+      echo "  No headscale yet (a new cluster)? Run with --no-tailnet first."
       exit 1
     fi
   fi
@@ -417,15 +443,15 @@ run_server_bootstrap() {
   ts_ip="$(tailscale ip -4 2>/dev/null | head -1 || true)"
 
   # ufw filters flannel VXLAN and the pod/service CIDRs: the cluster looks healthy and
-  # DNS quietly fails. Firewall at the provider layer instead.
+  # DNS quietly fails. Firewall in front of the host instead: the provider's, or a router.
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
     echo ""
     echo "      ! ufw is active. k3s needs it off, or explicitly opened for the"
     echo "        pod (10.42.0.0/16) and service (10.43.0.0/16) CIDRs — otherwise"
     echo "        pod networking and CoreDNS break in ways that look like app bugs."
     echo ""
-    echo "        Recommended: disable ufw and firewall at the PROVIDER layer, in"
-    echo "        front of the host (rules printed at the end of this script)."
+    echo "        Recommended: disable ufw and firewall in front of the host — the"
+    echo "        provider's firewall, or a router forwarding only 8443/tcp and 3478/udp."
     echo ""
     if [[ -z "${MC2_DISABLE_UFW:-}" ]]; then
       echo "Refusing: ufw is active and MC2_DISABLE_UFW is not set."
@@ -464,14 +490,27 @@ run_server_bootstrap() {
   systemctl restart systemd-journald >/dev/null 2>&1 || true
   echo "      ✓ journal capped at 500M (/etc/systemd/journald.conf.d/99-mc2.conf)"
 
+  # A machine that sleeps takes the whole cluster with it, and a laptop lid or a desktop
+  # power profile does that by default. A VPS never had either, so this costs nothing there.
+  echo "      Keeping the machine awake (no suspend, hibernate or lid action)"
+  systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target >/dev/null 2>&1 || true
+  mkdir -p /etc/systemd/logind.conf.d
+  printf '[Login]\nHandleLidSwitch=ignore\nHandleLidSwitchExternalPower=ignore\nHandleLidSwitchDocked=ignore\nIdleAction=ignore\n' >/etc/systemd/logind.conf.d/99-mc2.conf
+  systemctl reload systemd-logind >/dev/null 2>&1 || true
+  echo "      ✓ sleep targets masked, lid ignored (/etc/systemd/logind.conf.d/99-mc2.conf)"
+
   # Image GC does not count the BuildKit cache PVC, so the defaults fill the disk before
-  # it acts. In config.yaml, not INSTALL_K3S_EXEC, so a re-run fixes an existing node.
-  echo "      Setting kubelet image-GC thresholds (defaults fill this disk)"
+  # it acts. In config.yaml, not INSTALL_K3S_EXEC, so a re-run fixes an existing node —
+  # the API certificate's addresses too, which is how the tailnet one is added later.
+  echo "      Writing the k3s config (certificate addresses, image GC, snapshots)"
   mkdir -p /etc/rancher/k3s
   _k3s_cfg=/etc/rancher/k3s/config.yaml
   if [[ -f "$_k3s_cfg" ]] && ! grep -q "image-gc-high-threshold" "$_k3s_cfg" 2>/dev/null; then
     echo "      ! $_k3s_cfg already exists and does not set image-gc thresholds."
     echo "        Not overwriting it — merge these by hand:"
+    echo "          tls-san:"
+    echo "            - \"$public_ip\""
+    [[ -n "$ts_ip" ]] && echo "            - \"$ts_ip\""
     echo "          kubelet-arg:"
     echo "            - \"image-gc-high-threshold=70\""
     echo "            - \"image-gc-low-threshold=60\""
@@ -479,11 +518,18 @@ run_server_bootstrap() {
     echo "          etcd-snapshot-retention: 20"
   else
     # Snapshots stay local: off-server upload needs credentials, and this repo is public.
-    printf 'kubelet-arg:\n  - "image-gc-high-threshold=70"\n  - "image-gc-low-threshold=60"\netcd-snapshot-schedule-cron: "0 */6 * * *"\netcd-snapshot-retention: 20\n' >"$_k3s_cfg"
-    echo "      ✓ image GC at 70%%/60%%, etcd snapshots every 6h keeping 20 ($_k3s_cfg)"
+    {
+      echo "tls-san:"
+      echo "  - \"$public_ip\""
+      if [[ -n "$ts_ip" ]]; then echo "  - \"$ts_ip\""; fi
+      printf 'kubelet-arg:\n  - "image-gc-high-threshold=70"\n  - "image-gc-low-threshold=60"\netcd-snapshot-schedule-cron: "0 */6 * * *"\netcd-snapshot-retention: 20\n'
+    } >"$_k3s_cfg"
+    echo "      ✓ certificate for $public_ip${ts_ip:+ and $ts_ip}; image GC at 70%/60%;"
+    echo "        etcd snapshots every 6h keeping 20 ($_k3s_cfg)"
     if systemctl is-active --quiet k3s 2>/dev/null; then
-      echo "      ! k3s is already running — this file is read at startup, so the"
-      echo "        change is pending until:  systemctl restart k3s"
+      echo "      ! k3s is already running and reads this file at startup. An address"
+      echo "        missing from the API certificate is applied below with a restart;"
+      echo "        any other change waits for:  systemctl restart k3s"
       echo "        (brief API-server outage; running pods are not restarted)"
     fi
   fi
@@ -491,38 +537,69 @@ run_server_bootstrap() {
 
   # --- [2/3] k3s ---------------------------------------------------------------
   echo "[2/3] Installing k3s"
+  wait_ready() {
+    for _ in $(seq 1 60); do
+      /usr/local/bin/k3s kubectl get nodes 2>/dev/null | grep -q " Ready " && return 0
+      sleep 2
+    done
+    return 1
+  }
+  # Exact, not a prefix: 100.114.126.1 must not match a stale 100.114.126.12.
+  cert_names() {
+    openssl s_client -connect 127.0.0.1:6443 </dev/null 2>/dev/null \
+      | openssl x509 -noout -ext subjectAltName 2>/dev/null \
+      | grep -qE "IP Address:${1//./\\.}(,|\$)"
+  }
+  # Read from the live certificate, not from what config.yaml just gained: a run cut off
+  # before its restart, or a changed --ip, must still end with every address served.
+  _wanted=("$public_ip")
+  if [[ -n "$ts_ip" ]]; then _wanted+=("$ts_ip"); fi
   if systemctl is-active --quiet k3s 2>/dev/null; then
-    echo "      ✓ k3s already running — leaving it alone"
-  else
-    # Three install-time-only decisions: --tls-san (the certificate is baked now),
-    # --secrets-encryption (or a stolen snapshot hands over every password) and
-    # --cluster-init (SQLite has no snapshot mechanism at all).
-    tls_sans="--tls-san $public_ip"
-    if [[ -n "$ts_ip" ]]; then
-      echo "      ✓ tailscale detected ($ts_ip) — adding it to the API certificate"
-      tls_sans+=" --tls-san $ts_ip"
+    _unnamed=()
+    for _addr in "${_wanted[@]}"; do
+      cert_names "$_addr" || _unnamed+=("$_addr")
+    done
+    if [[ ${#_unnamed[@]} -gt 0 ]]; then
+      # The serving certificate is reconciled against tls-san at startup; the check
+      # below is what proves it, since the k3s docs do not promise it.
+      run_with_spinner "restarting k3s to add ${_unnamed[*]} to the API certificate" \
+        systemctl restart k3s
+      run_with_spinner "waiting for the node to become Ready" wait_ready
     else
-      # A certificate without the tailnet SAN cannot be fixed without reinstalling k3s.
+      echo "      ✓ k3s already running, its certificate names ${_wanted[*]} — leaving it alone"
+    fi
+  else
+    if [[ -n "$ts_ip" ]]; then
+      echo "      ✓ tailscale detected ($ts_ip) — it is in the API certificate"
+    elif [[ -z "$NO_TAILNET" ]]; then
+      # Not silently: a cluster nobody can reach over the tailnet looks finished.
       echo "      ✗ tailscale is installed but has no IPv4 address."
-      echo "        The API certificate is baked at install time and the tailnet"
-      echo "        address can only go in as a --tls-san, so continuing would"
-      echo "        produce a cluster this machine cannot be administered through."
-      echo ""
       echo "        Fix it, then re-run:  tailscale up --login-server=\$MC2_TS_LOGIN_SERVER --advertise-routes=$K3S_SERVICE_CIDR --accept-dns=false"
+      echo "        Or, on a new cluster whose headscale does not exist yet: --no-tailnet"
       exit 1
     fi
+    # Two install-time-only decisions: --secrets-encryption (or a stolen snapshot hands
+    # over every password) and --cluster-init (SQLite has no snapshot mechanism at all).
     run_with_spinner "curl get.k3s.io | sh ($K3S_VERSION)" \
       env INSTALL_K3S_VERSION="$K3S_VERSION" \
-      INSTALL_K3S_EXEC="$tls_sans --secrets-encryption --cluster-init" \
+      INSTALL_K3S_EXEC="--secrets-encryption --cluster-init" \
       bash -c 'curl -sfL https://get.k3s.io | sh -'
 
-    run_with_spinner "waiting for the node to become Ready" \
-      bash -c 'for i in $(seq 1 60); do
-                 /usr/local/bin/k3s kubectl get nodes 2>/dev/null | grep -q " Ready " && exit 0
-                 sleep 2
-               done
-               exit 1'
+    run_with_spinner "waiting for the node to become Ready" wait_ready
   fi
+
+  for _addr in "${_wanted[@]}"; do
+    if cert_names "$_addr"; then
+      echo "      ✓ the API certificate names $_addr"
+    else
+      echo "      ✗ the API certificate does not name $_addr."
+      echo "        First, $_k3s_cfg must list it under tls-san. If it does, k3s"
+      echo "        keeps the certificate in the kube-system/k3s-serving secret and"
+      echo "        /var/lib/rancher/k3s/server/tls/dynamic-cert.json; with both removed,"
+      echo "        a restart issues a new one from tls-san. Then re-run this script."
+      exit 1
+    fi
+  done
   echo ""
 
   # Absolute path: /usr/local/bin is not always on root's PATH in a non-login shell,
@@ -551,9 +628,9 @@ run_server_bootstrap() {
   # k3s names cluster, context and user all "default", which is how you deploy to the
   # wrong cluster. The address is the tailnet one; nothing else reaches 6443.
   if [[ -z "$ts_ip" ]]; then
-    echo "      ! No tailscale address — falling back to the public IP $public_ip."
-    echo "        The firewall drops 6443 there, so this kubeconfig will time out."
-    echo "        Fix tailscale and re-run rather than trusting the file below."
+    echo "      ! No tailscale address yet — this kubeconfig points at $public_ip, which"
+    echo "        answers only where that address is reachable (the LAN, behind a router)."
+    echo "        The run without --no-tailnet rewrites it to the tailnet address."
   fi
   kube_addr="${ts_ip:-$public_ip}"
   sed -e "s|https://127.0.0.1:6443|https://${kube_addr}:6443|" \
@@ -564,6 +641,19 @@ run_server_bootstrap() {
     /etc/rancher/k3s/k3s.yaml >"$KUBECONFIG_OUT"
   chmod 600 "$KUBECONFIG_OUT"
   echo "      ✓ $KUBECONFIG_OUT (context: $KUBE_CONTEXT_NAME)"
+
+  # Root logs in over ssh nowhere it should, so the copy goes to whoever ran sudo.
+  kube_user="root"
+  kube_file="$KUBECONFIG_OUT"
+  if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+    _home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+    if [[ -n "$_home" ]]; then
+      kube_user="$SUDO_USER"
+      kube_file="$_home/$(basename "$KUBECONFIG_OUT")"
+      install -m 600 -o "$SUDO_USER" -g "$(id -gn "$SUDO_USER")" "$KUBECONFIG_OUT" "$kube_file"
+      echo "      ✓ $kube_file (a copy $SUDO_USER can fetch)"
+    fi
+  fi
   echo ""
 
   echo "--------------------"
@@ -571,15 +661,23 @@ run_server_bootstrap() {
   echo ""
   echo "1. Fetch the kubeconfig — its own file, never merged into ~/.kube/config:"
   echo ""
-  echo "     scp root@${kube_addr}:${KUBECONFIG_OUT} ~/.kube/${KUBE_CONTEXT_NAME}.yaml"
+  echo "     scp ${kube_user}@${kube_addr}:${kube_file} ~/.kube/${KUBE_CONTEXT_NAME}.yaml"
   echo "     export KUBECONFIG=~/.kube/${KUBE_CONTEXT_NAME}.yaml && kubectl get nodes"
   echo ""
-  echo "2. The provider firewall stays a console step — mc2-terraform/README.md says why"
-  echo "   and how to verify it without locking yourself out."
+  echo "2. The inbound firewall sits in front of this host — a provider's, or a router"
+  echo "   forwarding only 8443/tcp and 3478/udp. mc2-terraform/README.md says how to"
+  echo "   verify it without locking yourself out."
   echo ""
-  echo "3. Bring the platform up from mc2-k8s — see docs/05-production-server.md."
-  echo "   The order there is a dependency chain, not a preference, and secrets now"
-  echo "   come from Infisical rather than a laptop."
+  if [[ -n "$NO_TAILNET" ]]; then
+    echo "3. Bring the platform up from mc2-k8s — see docs/05-production-server.md. Once"
+    echo "   headscale answers, mint a key (mc2 ops --tailnet key server --dev) and run"
+    echo "   this again without --no-tailnet: it joins the tailnet, adds that address to"
+    echo "   the API certificate and rewrites the kubeconfig."
+  else
+    echo "3. Bring the platform up from mc2-k8s — see docs/05-production-server.md."
+    echo "   The order there is a dependency chain, not a preference, and secrets now"
+    echo "   come from Infisical rather than a laptop."
+  fi
 }
 
 # ==============================================================================
@@ -1012,6 +1110,11 @@ run_member_bootstrap() {
   echo "Open a project in the IDE you prefer: --setup writes run configurations for"
   echo "JetBrains and VS Code alike."
 }
+
+if [[ -n "$NO_TAILNET" && "$MODE" != "server" ]]; then
+  echo "--no-tailnet belongs to --server."
+  exit 1
+fi
 
 case "$MODE" in
   server) run_server_bootstrap ;;

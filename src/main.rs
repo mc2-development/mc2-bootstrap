@@ -30,9 +30,12 @@ struct Cli {
     /// Developer: the repositories to clone instead of a preset, comma-separated.
     #[arg(long, value_delimiter = ',')]
     repos: Option<Vec<String>>,
-    /// Server: the public IP, when the detected one is wrong.
+    /// Server: the address k3s serves on, when the detected one is wrong (behind a router, the LAN one).
     #[arg(long)]
     ip: Option<String>,
+    /// Server: k3s first, on a box whose tailnet does not exist yet; a later run joins it.
+    #[arg(long)]
+    no_tailnet: bool,
     /// Developer: run the plan without asking first.
     #[arg(long)]
     yes: bool,
@@ -67,20 +70,24 @@ fn main() -> Result<ExitCode> {
         role,
         repos,
         ip,
+        no_tailnet,
         yes,
     } = Cli::parse();
     let machine = detect::machine()?;
-    let checks = server::checks(&machine, ip.clone(), None);
+    let checks = server::checks(&machine, ip.clone(), no_tailnet, None);
     let terminal = std::io::stdout().is_terminal();
 
     let setup = mode.unwrap_or_else(|| detect::suggested_setup(&machine));
+    if setup != Setup::Server && no_tailnet {
+        bail!("--no-tailnet is for the server setup");
+    }
     if setup == Setup::Server && (role.is_some() || repos.is_some()) {
         bail!("--role and --repos are for the developer setup; a server clones nothing");
     }
     let given = match (setup, role, repos) {
         (Setup::Developer, Some(role), _) => Some(Selection::new(setup, role)),
         (Setup::Developer, None, Some(names)) => Some(Selection::custom(known_repos(&names)?)),
-        // Asked for by name, or unattended: the Terraform hook has no terminal.
+        // Asked for by name, or unattended: a run over ssh may have no terminal.
         (Setup::Server, ..) if mode.is_some() || !terminal => {
             Some(Selection::new(setup, Role::Everything))
         }
@@ -108,7 +115,12 @@ fn main() -> Result<ExitCode> {
                 ExitCode::SUCCESS
             }
         }
-        Setup::Server => server_report(&server::checks(&machine, ip, sel.passphrase.as_deref())),
+        Setup::Server => server_report(&server::checks(
+            &machine,
+            ip,
+            no_tailnet,
+            sel.passphrase.as_deref(),
+        )),
     })
 }
 
@@ -189,7 +201,7 @@ fn developer(machine: &Machine, sel: &Selection) {
     );
 }
 
-// A refusal is what someone reads the provider's console for, so every check is printed.
+// A refusal is what someone reads the ssh session for, so every check is printed.
 fn server_report(checks: &[Check]) -> ExitCode {
     println!("Server (k3s host)\n");
     for c in checks {

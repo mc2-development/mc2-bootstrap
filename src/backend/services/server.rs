@@ -21,7 +21,7 @@ pub fn passphrase_matches(passphrase: &str) -> bool {
     sha256(passphrase) == PASSPHRASE_SHA256
 }
 
-// Typed into the wizard, or handed over by Terraform and the ssh repair.
+// Typed into the wizard, or passed in the environment through sudo over ssh.
 pub fn passphrase(typed: Option<&str>) -> Option<String> {
     typed
         .map(str::to_string)
@@ -34,7 +34,7 @@ pub fn passphrase_check(typed: Option<&str>) -> Check {
             "passphrase",
             "not set",
             false,
-            "MC2_SERVER_PASSPHRASE: Terraform passes it, and so does the ssh repair",
+            "MC2_SERVER_PASSPHRASE, passed through sudo env",
         ),
         Some(p) => {
             let ok = passphrase_matches(&p);
@@ -49,7 +49,12 @@ pub fn passphrase_check(typed: Option<&str>) -> Check {
 }
 
 // The guards bootstrap.sh --server refused on, in its order. Nothing here changes the machine.
-pub fn checks(m: &Machine, ip: Option<String>, typed: Option<&str>) -> Vec<Check> {
+pub fn checks(
+    m: &Machine,
+    ip: Option<String>,
+    no_tailnet: bool,
+    typed: Option<&str>,
+) -> Vec<Check> {
     let mut out = vec![check(
         "platform",
         m.os.to_string(),
@@ -80,10 +85,10 @@ pub fn checks(m: &Machine, ip: Option<String>, typed: Option<&str>) -> Vec<Check
     ));
     let ip = ip.or_else(public_ip);
     out.push(check(
-        "public IP",
+        "address",
         ip.clone().unwrap_or_else(|| "unknown".into()),
         ip.is_some(),
-        "pass it explicitly: --ip <address>",
+        "pass it explicitly: --ip <address>, the LAN one behind a router",
     ));
     let missing: Vec<&str> = ["curl", "systemctl"]
         .into_iter()
@@ -99,8 +104,22 @@ pub fn checks(m: &Machine, ip: Option<String>, typed: Option<&str>) -> Vec<Check
         missing.is_empty(),
         "install curl and run on a systemd distribution",
     ));
-    // Without a key `tailscale up` blocks on a browser URL nobody is watching.
     let joined = system::capture("tailscale", &["status"]).is_some();
+    // k3s before its own headscale: a joined node would lose its tailnet address from the certificate.
+    if no_tailnet {
+        out.push(check(
+            "tailnet",
+            if joined {
+                "already joined"
+            } else {
+                "later (--no-tailnet)"
+            },
+            !joined,
+            "drop --no-tailnet: this machine is already on a tailnet",
+        ));
+        return with_ufw(out);
+    }
+    // Without a key `tailscale up` blocks on a browser URL nobody is watching.
     let key = system::var("MC2_TS_AUTHKEY").is_some();
     out.push(check(
         "tailnet key",
@@ -112,7 +131,7 @@ pub fn checks(m: &Machine, ip: Option<String>, typed: Option<&str>) -> Vec<Check
             "not set"
         },
         joined || key,
-        "MC2_TS_AUTHKEY, minted by Terraform or `mc2 --tailnet key server`",
+        "MC2_TS_AUTHKEY from `mc2 ops --tailnet key server --dev`; a new cluster runs --no-tailnet first",
     ));
     // A headscale key offered to tailscale.com is rejected, and the node joins nothing.
     let login = system::var("MC2_TS_LOGIN_SERVER");
@@ -122,6 +141,10 @@ pub fn checks(m: &Machine, ip: Option<String>, typed: Option<&str>) -> Vec<Check
         joined || !key || login.is_some(),
         "MC2_TS_LOGIN_SERVER=https://headscale.mc2-dev.com:8443",
     ));
+    with_ufw(out)
+}
+
+fn with_ufw(mut out: Vec<Check>) -> Vec<Check> {
     let ufw_active =
         system::capture("ufw", &["status"]).is_some_and(|s| s.contains("Status: active"));
     let may_disable = system::var("MC2_DISABLE_UFW").is_some();
